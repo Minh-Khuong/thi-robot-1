@@ -1,0 +1,34 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Large videos & screen recordings (GitHub 100 MB limit)
+*.mp4
+*.mov
+*.avi
+*.mkv
+
+# Heavy PDFs & archives
+Tiên phong Công nghệ năm 2026.pdf
+*.zip
+*.rar
+*.7z
+
+# Vision AI datasets, model weights, snapshots & archives
+vision_ai/dataset/
+vision_ai/dataset_v2/
+vision_ai/phan_loai_theo_loai/
+vision_ai/_archive/
+vision_ai/runs/
+vision_ai/snapshots/
+*.pt
+
+# Heavy raw simulation media
+arm_6dof_sim/real_arm_media/
+arm_6dof_sim/lib/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini

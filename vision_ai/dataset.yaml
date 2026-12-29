@@ -1,0 +1,16 @@
+# Dataset 3 loại trái cây cho robot thu hoạch thông minh (YOLOv8)
+# Cấu trúc thư mục:
+# vision_ai/dataset/
+#   images/train/*.jpg
+#   images/val/*.jpg
+#   labels/train/*.txt
+#   labels/val/*.txt
+
+path: ./dataset
+train: images/train
+val: images/val
+
+names:
+  0: xoai
+  1: bi_ngo
+  2: hong
