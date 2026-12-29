@@ -107,6 +107,7 @@ float         curAngle[6]   = { 90.0f, 97.0f, 90.0f, 95.0f, 5.0f, (float)GRIP_OP
 bool          chPowered[6]  = { false, false, false, false, false, false };
 bool          isLocked      = false;
 bool          estopFlag     = false;
+volatile bool holdFlag      = false;
 bool          armActive     = false;
 unsigned long ch5OnSinceMs  = 0;
 
@@ -249,6 +250,8 @@ bool safetyTick() {
         triggerEstopAll();
         replyLaptop("OK:ESTOP");
         return false;
+      } else if (su == "ARM:HOLD") {
+        holdFlag = true;
       } else if (su == "PING" || su == "ARM:PING") {
         sendArmMsg(checkI2C() ? "PONG|PCA=OK" : "PONG|PCA=ERR");
       }
@@ -470,6 +473,35 @@ String getPoseStr() {
   return s;
 }
 
+// 5 khớp CH0..CH4 cùng xuất phát và cùng tới nơi, chạy êm đầu cuối (kẹp CH5 vẫn dùng lệnh J)
+#define MOVE_ALL_MAX_DPS 60
+void moveAllJoints(const int goalIn[5], int dps) {
+  dps = constrain(dps, 5, MOVE_ALL_MAX_DPS);
+  float a0[5], goal[5], diff = 0;
+  for (uint8_t c = 0; c < 5; c++) {
+    goal[c] = clampSafeAngle(c, (float)goalIn[c]);
+    a0[c] = curAngle[c];
+    diff = max(diff, (float)fabs(goal[c] - a0[c]));
+  }
+  unsigned long durMs = max(100UL, (unsigned long)(diff / dps * 1000.0f));
+  unsigned long t0 = millis();
+  holdFlag = false;
+  while (true) {
+    if (!safetyTick()) return;            // dừng khẩn cấp: servo đã bị ngắt
+    if (holdFlag) break;
+    float t = min(1.0f, (float)(millis() - t0) / durMs);
+    float ease = t * t * (3.0f - 2.0f * t);
+    for (uint8_t c = 0; c < 5; c++) {
+      curAngle[c] = a0[c] + (goal[c] - a0[c]) * ease;
+      writeServoRaw(c, curAngle[c]);
+    }
+    if (t >= 1.0f) break;
+    delay(12);
+  }
+  holdFlag = false;
+  sendArmMsg(getPoseStr());
+}
+
 void handleArmCommand(String armCmd) {
   armCmd.trim();
   if (armCmd.length() == 0) return;
@@ -506,6 +538,19 @@ void handleArmCommand(String armCmd) {
     doAutoLowCycle();
   } else if (upper == "PING") {
     sendArmMsg(checkI2C() ? "PONG|PCA=OK" : "PONG|PCA=ERR");
+  } else if (upper == "M?") {
+    sendArmMsg("MV:1");
+  } else if (upper == "HOLD") {
+    sendArmMsg(getPoseStr());
+  } else if (upper.startsWith("M ")) {
+    int g[5], v = 0;
+    if (sscanf(upper.c_str() + 2, "%d %d %d %d %d %d", &g[0], &g[1], &g[2], &g[3], &g[4], &v) != 6) {
+      sendArmMsg("ERR:M_FMT");
+    } else if (!isLocked || estopFlag) {
+      sendArmMsg("ERR:CAN_HOME");         // chưa về HOME thì không tự quay
+    } else {
+      moveAllJoints(g, v);
+    }
   } else if (upper == "?" || upper == "STATUS") {
     sendArmMsg(getPoseStr());
   } else if (upper.startsWith("J")) {

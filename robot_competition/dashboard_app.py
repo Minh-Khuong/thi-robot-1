@@ -11,16 +11,19 @@ An toàn: Nút đỏ DỪNG KHẨN CẤP (hoặc phím Space) luôn hoạt độ
 """
 import argparse
 import collections
+import csv
 import json
 import math
+import os
 import re
+import secrets
 import socket
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -139,8 +142,13 @@ FOCAL_GEOM = 1.01  # sqrt(FX_NORM * FY_NORM)
 # Đường kính quả thật hiệu chuẩn từ 2 video 02:42 (đối chiếu servo MG996R 4.0cm & khoảng hụt +2.5..3cm)
 FRUIT_DIAM_CM = {"xoai": 4.8, "hong": 4.5, "bi_ngo": 4.8}
 VISION_CALIB_FILE = Path(__file__).resolve().parent / "vision_calib.json"
+ARUCO_CSV_FILE = Path(__file__).resolve().parent / "ket_qua_ma.csv"
+ARUCO_TREE_CM = 7.5
+ARUCO_FRUIT_CM = 1.5
+ARUCO_CAM2_F = 0.866
 VP_SCAN_TIERS = [(97, 112, 25), (110, 145, 20), (120, 145, 25), (97, 105, 55), (120, 160, 20)]
-VP_RETRY_NUDGES = [(0.0, 0.0), (1.5, 0.0), (3.0, 0.0), (2.2, 0.7), (3.5, 0.5), (2.2, -0.5)]
+VP_JAW_WRAP_CM = 0.8      # Đưa quả lọt sâu thêm vào giữa ngàm dây thun thay vì dừng ngay mép vỏ
+VP_RETRY_NUDGES = [(0.0, 0.0), (1.5, 0.0), (3.0, 0.0), (2.0, 1.0), (3.5, 0.8), (2.0, -0.8)]
 VP_SCAN_CH0_CENTER_FIRST = [90, 70, 50, 110, 130]
 VP_SCAN_CH0_SERP = [50, 70, 90, 110, 130]
 
@@ -159,6 +167,7 @@ def default_vision_calib() -> dict:
         "fy_norm": FY_NORM,
         "diam": dict(FRUIT_DIAM_CM),
         "samples": {},
+        "auto_measured": [],
     }
 
 
@@ -178,6 +187,8 @@ def load_vision_calib() -> dict:
                             calib["diam"][k] = round(float(raw["diam"][k]), 3)
                 if isinstance(raw.get("samples"), dict):
                     calib["samples"] = raw["samples"]
+                if isinstance(raw.get("auto_measured"), list):
+                    calib["auto_measured"] = [str(k) for k in raw["auto_measured"] if str(k) in FRUIT_DIAM_CM]
     except (OSError, ValueError, TypeError):
         pass
     return calib
@@ -264,6 +275,56 @@ def fruit_pos_vehicle(pose, cls_name: str, box_xyxy, w: float, h: float, calib: 
     y_f = y_cam + z * math.cos(phi3) + up_c * math.sin(phi3) + GRIP_BELLY_BIAS_Y
     right_f = CAM_OFF_X + right_c
     return arm_to_vehicle(pose[0], x_f, right_f, y_f), z, clipped
+
+
+def solve_fruit_diam_2view(obs1, obs2, base_calib: dict):
+    """Tìm đường kính quả (cm) khiến 2 góc nhìn khác nhau cùng hội tụ vào 1 điểm 3D duy nhất.
+    obs = (pose, cls_name, box_xyxy, w, h). Trả về (best_d, min_err_cm)."""
+    pose1, cls1, box1, w1, h1 = obs1
+    pose2, cls2, box2, w2, h2 = obs2
+    trial_cal = {
+        "fx_norm": float(base_calib["fx_norm"]),
+        "fy_norm": float(base_calib["fy_norm"]),
+        "diam": dict(base_calib["diam"]),
+    }
+    best_err = 1e9
+    best_d = float(trial_cal["diam"].get(cls1, 4.5))
+    for d in np.arange(1.8, 9.01, 0.05):
+        trial_cal["diam"][cls1] = float(d)
+        trial_cal["diam"][cls2] = float(d)
+        p1 = fruit_pos_vehicle(pose1, cls1, box1, w1, h1, trial_cal)[0]
+        p2 = fruit_pos_vehicle(pose2, cls2, box2, w2, h2, trial_cal)[0]
+        err = float(np.linalg.norm(p1 - p2))
+        if err < best_err:
+            best_err = err
+            best_d = float(d)
+    return round(best_d, 2), round(best_err, 3)
+
+
+def verify_same_fruit_view(prev_obs, cur_obs, prev_P, cur_P, cur_pose, cur_clipped: bool):
+    """Kiểm tra tại cùng góc nhìn xem box hiện tại có phải quả cũ còn nằm trên cây hay không.
+    Ưu tiên IoU 2D > 0.40; nếu bị cắt mép gần ống kính (quả nằm trong kẹp) thì bỏ qua; còn lại xét khoảng cách tia 3D < 4 cm."""
+    a = prev_obs[2]
+    b = cur_obs[2]
+    inter_w = max(0.0, min(float(a[2]), float(b[2])) - max(float(a[0]), float(b[0])))
+    inter_h = max(0.0, min(float(a[3]), float(b[3])) - max(float(a[1]), float(b[1])))
+    inter = inter_w * inter_h
+    area_a = max(1e-6, (float(a[2]) - float(a[0])) * (float(a[3]) - float(a[1])))
+    area_b = max(1e-6, (float(b[2]) - float(b[0])) * (float(b[3]) - float(b[1])))
+    iou = inter / max(1e-6, area_a + area_b - inter)
+    if iou > 0.40:
+        return True, f"IoU={iou:.2f}"
+    if cur_clipped:
+        return False, "clipped_near_jaw"
+    x_cam, y_cam, _ = cam_pose_in_arm(cur_pose)
+    c_pos = arm_to_vehicle(cur_pose[0], x_cam, CAM_OFF_X, y_cam)
+    u = np.asarray(cur_P, dtype=float) - c_pos
+    v = np.asarray(prev_P, dtype=float) - c_pos
+    u_norm = float(np.linalg.norm(u))
+    d_ray = float(np.linalg.norm(np.cross(u, v)) / max(1e-6, u_norm))
+    if d_ray < 4.0:
+        return True, f"ray={d_ray:.1f}cm"
+    return False, f"ray={d_ray:.1f}cm"
 
 
 def ik_exact_for_phi(ch0_deg: float, x: float, y: float, phi_deg: float, grip_deg: int = 105, max_load_pct: float = 88.0):
@@ -436,6 +497,29 @@ def gripper_target_uv(dist_cm: float):
     u = min(0.80, max(0.52, 0.50 + FX_NORM * (-CAM_OFF_X) / z))
     v = min(0.78, max(0.52, 0.50 + FY_NORM * CAM_OFF_Y / z))
     return (u, v)
+
+
+def compute_pregrasp_ibvs_delta(pose, uv_off, z_cm: float, calib: dict = None):
+    """Tính vi chỉnh (d_ch0_deg, d_y_cm) tại pose_pre theo tâm ngắm ngàm kẹp động."""
+    cal = calib or default_vision_calib()
+    z = max(6.0, float(z_cm))
+    u_t, v_t = gripper_target_uv(z)
+    cx_n = 0.5 + float(uv_off[0])
+    cy_n = 0.5 + float(uv_off[1])
+    ex = cx_n - u_t
+    ey = cy_n - v_t
+    fx_n = float(cal["fx_norm"])
+    fy_n = float(cal["fy_norm"])
+    x_cam, _, _ = cam_pose_in_arm(pose)
+    if abs(ex) > 0.05:
+        d_ch0 = max(-7.0, min(7.0, -math.degrees(math.atan2(ex / fx_n * z, max(10.0, x_cam + z)))))
+    else:
+        d_ch0 = 0.0
+    if abs(ey) > 0.05:
+        d_y = max(-2.2, min(2.2, -ey / fy_n * z * 0.75))
+    else:
+        d_y = 0.0
+    return round(d_ch0, 2), round(d_y, 2)
 
 
 def estimate_fruit_3d(pose, cls_name: str, cx_n: float, cy_n: float, bw_n: float, bh_n: float) -> dict:
@@ -1173,7 +1257,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       <!-- DUAL THEATER CAMERAS -->
       <section class="cams">
         <div class="cam">
-          <img src="/stream/cam1" alt="Camera 1">
+          <img id="imgCam1" src="/stream/cam1" alt="Camera 1">
           <div class="cam-top">
             <span class="hud-glass"><span class="dot" id="cam1Dot"></span>CAM 1 · Trái cây</span>
             <div class="cam-actions">
@@ -1189,10 +1273,13 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
 
         <div class="cam">
-          <img src="/stream/cam2" alt="Camera 2">
+          <img id="imgCam2" src="/stream/cam2" alt="Camera 2">
           <div class="cam-top">
             <span class="hud-glass"><span class="dot" id="cam2Dot"></span>CAM 2 · Mã ArUco</span>
-            <span class="hud-glass mono green" id="cam2Pill">Cây: --</span>
+            <div class="cam-actions">
+              <span class="hud-glass mono green" id="cam2Pill">Cây: --</span>
+              <button type="button" class="hud-btn" onclick="clearAruco()" title="Xóa danh sách mã đã đọc">Xóa mã</button>
+            </div>
           </div>
           <div class="cam-bot">
             <span class="hud-glass mono">DICT_4X4_100</span>
@@ -1311,26 +1398,39 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <div class="vp-box span2" id="vpBox">
                   <div class="vp-head">
                     <span>Chỉnh Auto CAM 1 — Chậm &amp; Dò lại thông minh</span>
-                    <span class="hint" id="vpDiamLbl" style="font-family:var(--mono);color:#7dd3fc">Xoài 4.8 · Hồng 4.5 · Bí 4.8 cm</span>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                      <span class="badge opt" id="vpFwBadge">FW V1 · Từng khớp</span>
+                      <button type="button" class="btn sm" id="btnSwitchModel" onclick="switchModel()" title="Chuyển nhanh giữa AI V5 và AI V4">AI V5 / V4</button>
+                      <span class="hint" id="vpDiamLbl" style="font-family:var(--mono);color:#7dd3fc">Xoài 4.8 · Hồng 4.5 · Bí 4.8 cm</span>
+                    </div>
                   </div>
                   <div class="vp-info" id="vpTargetInfo">Sẵn sàng. Phím P = dừng mềm (giữ lực) · SPACE = dừng khẩn cấp.</div>
                   <div class="vp-grid">
-                    <label class="vp-item"><span>Tay chậm <b id="lblVpSpd">10°/s</b></span><input type="range" id="vpSpd" min="4" max="25" step="1" value="10" oninput="lblVpSpd.textContent=this.value+'°/s';sendVpCfgDebounced()"></label>
-                    <label class="vp-item"><span>Áp sát thẳng <b id="lblVpApp">6 mm/s</b></span><input type="range" id="vpApp" min="3" max="16" step="1" value="6" oninput="lblVpApp.textContent=this.value+' mm/s';sendVpCfgDebounced()"></label>
+                    <label class="vp-item"><span>Tay chậm <b id="lblVpSpd">10°/s</b></span><input type="range" id="vpSpd" min="4" max="60" step="1" value="10" oninput="lblVpSpd.textContent=this.value+'°/s';sendVpCfgDebounced()"></label>
+                    <label class="vp-item"><span>Áp sát thẳng <b id="lblVpApp">6 mm/s</b></span><input type="range" id="vpApp" min="3" max="35" step="1" value="6" oninput="lblVpApp.textContent=this.value+' mm/s';sendVpCfgDebounced()"></label>
                     <label class="vp-item"><span>Thử lại tối đa <b id="lblVpRet">3 lần</b></span><input type="range" id="vpRet" min="1" max="5" step="1" value="3" oninput="lblVpRet.textContent=this.value+' lần';sendVpCfgDebounced()"></label>
                     <label class="vp-item"><span>Sâu thêm <b id="lblVpDepth">0.0 cm</b></span><input type="range" id="vpDepth" min="-3" max="3" step="0.2" value="0" oninput="lblVpDepth.textContent=Number(this.value).toFixed(1)+' cm';sendVpCfgDebounced()"></label>
                     <label class="vp-item"><span>Cao thêm <b id="lblVpHeight">0.0 cm</b></span><input type="range" id="vpHeight" min="-3" max="3" step="0.2" value="0" oninput="lblVpHeight.textContent=Number(this.value).toFixed(1)+' cm';sendVpCfgDebounced()"></label>
                     <label class="vp-item"><span>Tin cậy AI <b id="lblVpConf">42%</b></span><input type="range" id="vpConf" min="30" max="85" step="1" value="42" oninput="lblVpConf.textContent=this.value+'%';sendVpCfgDebounced()"></label>
                   </div>
                   <div class="vp-calib">
-                    <label style="display:inline-flex;align-items:center;gap:5px;color:#fde68a;font-weight:700;cursor:pointer;margin-right:auto">
+                    <label style="display:inline-flex;align-items:center;gap:5px;color:#fde68a;font-weight:700;cursor:pointer;margin-right:8px">
                       <input type="checkbox" id="vpPersist" checked onchange="updateVpCfg()">
-                      Bám quả tới khi bắt được (không bỏ cuộc)
+                      Bám quả liên tục
                     </label>
-                    <span>Cách quả (cm):</span>
+                    <label style="display:inline-flex;align-items:center;gap:5px;color:#7dd3fc;font-weight:700;cursor:pointer;margin-right:8px">
+                      <input type="checkbox" id="vpAntiBlind" checked onchange="updateVpCfg()">
+                      Quét 4 góc
+                    </label>
+                    <label style="display:inline-flex;align-items:center;gap:5px;color:#6ee7b7;font-weight:700;cursor:pointer;margin-right:auto">
+                      <input type="checkbox" id="vpAutoSize" checked onchange="updateVpCfg()">
+                      Tự đo cỡ 2 góc
+                    </label>
+                    <span>Cách (cm):</span>
                     <input type="number" class="vp-num" id="vpCalDist" min="8" max="60" step="0.5" value="20">
-                    <button type="button" class="btn sm amber" id="btnVpCal" onclick="calibrateVisionFruit()">📏 Dạy cỡ quả</button>
-                    <button type="button" class="btn sm" onclick="resetVisionCalib()">↺ Mặc định</button>
+                    <button type="button" class="btn sm amber" id="btnVpCal" onclick="calibrateVisionFruit()">📏 Dạy cỡ</button>
+                    <button type="button" class="btn sm" onclick="forgetVisionSize()" title="Bắt buộc tự đo lại cỡ quả bằng 2 góc nhìn">↺ Quên cỡ</button>
+                    <button type="button" class="btn sm" onclick="resetVisionCalib()">Mặc định</button>
                   </div>
                 </div>
                 <button type="button" class="btn emerald span2" onclick="sendArm('AUTO')">▶ Chu trình 1 (Quả cao/ngang): Gắp → Home → Ngửa CH3 thả rổ</button>
@@ -1524,8 +1624,15 @@ let heldKeys = new Set();
 let activeDriveBtn = null;
 let driveTimer = null;
 
+const LAN_QS = location.search || "";
+if (LAN_QS){
+  const ic1 = document.getElementById("imgCam1");
+  const ic2 = document.getElementById("imgCam2");
+  if (ic1) ic1.src = "/stream/cam1" + LAN_QS;
+  if (ic2) ic2.src = "/stream/cam2" + LAN_QS;
+}
 function post(url, body){
-  return fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body||{})})
+  return fetch(url + LAN_QS, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body||{})})
     .then(r => r.json()).catch(() => ({}));
 }
 function triggerEstop(){ seqToken++; stopDriveLoop(false); post("/api/estop"); }
@@ -1607,13 +1714,23 @@ function syncTargetsToCurrent(){
 async function runAllChanged(){
   const myTok = ++seqToken;
   const queue = [];
+  const nextPose = curPose.slice();
   for (let i = 0; i < 6; i++){
     const deg = clampJoint(i, document.getElementById("sn" + i).value);
-    if (deg !== null && deg !== curPose[i]) queue.push([i, deg]);
+    if (deg !== null && deg !== curPose[i]){
+      queue.push([i, deg]);
+      nextPose[i] = deg;
+    }
   }
   const hint = document.getElementById("servoQueueHint");
   if (!queue.length){
     hint.textContent = "Chưa có khớp nào thay đổi so với góc hiện tại.";
+    return;
+  }
+  const ch04Changed = queue.filter(([ch]) => ch < 5).length;
+  if (lastState && lastState.fw_v2 && ch04Changed >= 2){
+    hint.textContent = `FW V2: đang quay đồng thời ${ch04Changed} khớp tới góc đích…`;
+    post("/api/arm_move_all", {pose: nextPose, speed: 25});
     return;
   }
   const btnAll = document.getElementById("btnRunAll");
@@ -1649,8 +1766,21 @@ function updateVpCfg(){
     height_bias: parseFloat(document.getElementById("vpHeight").value),
     conf: parseInt(document.getElementById("vpConf").value, 10) / 100.0,
     persist: document.getElementById("vpPersist").checked,
+    anti_blind: document.getElementById("vpAntiBlind").checked,
+    auto_size: document.getElementById("vpAutoSize").checked,
   };
   post("/api/vision_config", body);
+}
+function switchModel(){
+  post("/api/switch_model").then(r => {
+    if (r && r.ok === false && r.reason) document.getElementById("vpTargetInfo").textContent = r.reason;
+  });
+}
+function forgetVisionSize(){
+  post("/api/vision_forget_size");
+}
+function clearAruco(){
+  post("/api/clear_aruco");
 }
 function calibrateVisionFruit(){
   const dist = parseFloat(document.getElementById("vpCalDist").value || "20");
@@ -1784,7 +1914,7 @@ function esc(s){
 
 async function poll(){
   try{
-    const st = await fetch("/api/state").then(r => r.json());
+    const st = await fetch("/api/state" + LAN_QS).then(r => r.json());
     lastState = st;
 
     const onlineCnt = (st.readiness || []).filter(x => x.online).length;
@@ -1912,8 +2042,18 @@ async function poll(){
       }
       const btnCal = document.getElementById("btnVpCal");
       if (btnCal) btnCal.disabled = !!vc.calibrating || !!st.vision_pick_active;
+      const fwB = document.getElementById("vpFwBadge");
+      if (fwB){
+        fwB.textContent = st.fw_v2 ? "FW V2 · 5 khớp đồng thời" : "FW V1 · Từng khớp";
+        fwB.className = "badge " + (st.fw_v2 ? "ok" : "opt");
+      }
+      const btnSw = document.getElementById("btnSwitchModel");
+      if (btnSw){
+        btnSw.disabled = !!st.vision_pick_active || !!st.model_switching || (st.available_models_count || 0) < 2;
+        btnSw.textContent = st.model_switching ? "Đang nạp AI…" : (st.model_name ? `${st.model_name} ⇄` : "AI V5 / V4");
+      }
       const ae = document.activeElement;
-      const inVp = ae && ["vpSpd","vpApp","vpRet","vpDepth","vpHeight","vpConf","vpPersist"].includes(ae.id);
+      const inVp = ae && ["vpSpd","vpApp","vpRet","vpDepth","vpHeight","vpConf","vpPersist","vpAntiBlind","vpAutoSize"].includes(ae.id);
       if (!inVp && (!vpCfgSynced || !vpCfgTimer)){
         document.getElementById("vpSpd").value = vc.arm_speed;
         document.getElementById("lblVpSpd").textContent = vc.arm_speed + "°/s";
@@ -1930,10 +2070,17 @@ async function poll(){
         document.getElementById("lblVpConf").textContent = confPct + "%";
         const perEl = document.getElementById("vpPersist");
         if (perEl) perEl.checked = (vc.persist !== false);
+        const abEl = document.getElementById("vpAntiBlind");
+        if (abEl) abEl.checked = (vc.anti_blind !== false);
+        const asEl = document.getElementById("vpAutoSize");
+        if (asEl) asEl.checked = (vc.auto_size !== false);
         vpCfgSynced = true;
       }
     }
-    document.getElementById("cam2Pill").textContent = st.tree_id ? ("Cây: T" + st.tree_id + (st.tree_fresh ? "" : " (cũ)")) : "Cây: --";
+    const c2Fruits = (st.cam2.seen_codes || []).filter(id => id >= 10).slice(-4).map(id => "#" + id);
+    const c2Tree = st.tree_id ? ("Cây: T" + st.tree_id + (st.tree_fresh ? "" : " (cũ)")) : "Cây: --";
+    const c2Mir = st.cam2.mirror ? " [GƯƠNG]" : "";
+    document.getElementById("cam2Pill").textContent = c2Tree + (c2Fruits.length ? " · Quả: " + c2Fruits.join(",") : "") + c2Mir;
     document.getElementById("cam2Fps").textContent = st.cam2.fps.toFixed(1) + " FPS";
 
     // Control card
@@ -2041,6 +2188,75 @@ def create_aruco_detector():
     return lambda gray: aruco.detectMarkers(gray, dictionary, parameters=params)
 
 
+def _detect_aruco_pass(detect_fn, gray, scale: float = 1.0) -> dict:
+    src = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC) if scale > 1.0 else gray
+    corners, ids, _ = detect_fn(src)
+    if ids is None or len(ids) == 0:
+        return {}
+    out = {}
+    for g, mid_val in zip(corners, np.asarray(ids).reshape(-1)):
+        mid = int(mid_val)
+        if not (1 <= mid <= 6 or 10 <= mid <= 99):
+            continue
+        pts = np.asarray(g, dtype=np.float32).reshape(4, 2)
+        if scale > 1.0:
+            pts = (pts + 0.5) / scale - 0.5
+        out[mid] = pts
+    return out
+
+
+def detect_aruco_enhanced(detect_fn, gray, allow_upscale: bool = False) -> dict:
+    """Đọc mã ArUco tốc độ cao (mặc định 1× gốc, KHÔNG phóng to 2×/3× trong luồng stream để chống lag)."""
+    found = _detect_aruco_pass(detect_fn, gray, 1.0)
+    if allow_upscale and not any(10 <= mid <= 99 for mid in found):
+        k = 3.0 if gray.shape[1] <= 400 else 2.0
+        up = _detect_aruco_pass(detect_fn, gray, k)
+        for mid, pts in up.items():
+            if mid not in found:
+                found[mid] = pts
+    return found
+
+
+def estimate_aruco_dist_cm(mid: int, corners_4x2, w: int, h: int, f_norm: float = ARUCO_CAM2_F):
+    """Ước lượng khoảng cách (cm) từ CAM #2 tới tâm mã bằng solvePnP (SOLVEPNP_IPPE_SQUARE)."""
+    half = (ARUCO_TREE_CM if mid <= 6 else ARUCO_FRUIT_CM) * 0.5
+    obj_pts = np.array([[-half, half, 0.0], [half, half, 0.0], [half, -half, 0.0], [-half, -half, 0.0]], dtype=np.float32)
+    cam_mat = np.array([[f_norm * w, 0.0, (w - 1) * 0.5], [0.0, f_norm * w, (h - 1) * 0.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+    try:
+        ok, _, tvec = cv2.solvePnP(obj_pts, np.asarray(corners_4x2, dtype=np.float32), cam_mat, None, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+        if ok:
+            return round(float(np.linalg.norm(tvec)), 1)
+    except cv2.error:
+        pass
+    return None
+
+
+class ArucoStabilityFilter:
+    """Chống đọc nhầm: chỉ công nhận mã khi xuất hiện >= 3 trong 5 khung gần nhất."""
+
+    def __init__(self, maxlen: int = 5, min_hits: int = 3):
+        self.window = collections.deque(maxlen=maxlen)
+        self.min_hits = min_hits
+        self.confirmed_counts = {}
+        self.active = set()
+
+    def update(self, ids) -> list:
+        cur = set(int(i) for i in ids)
+        self.window.append(cur)
+        cnt = collections.Counter(i for s in self.window for i in s)
+        stable = {i for i, n in cnt.items() if n >= self.min_hits}
+        newly = sorted(stable - self.active)
+        self.active = stable
+        for i in newly:
+            self.confirmed_counts[i] = self.confirmed_counts.get(i, 0) + 1
+        return newly
+
+    def clear(self):
+        self.window.clear()
+        self.confirmed_counts.clear()
+        self.active.clear()
+
+
 def make_placeholder_jpeg(title: str, subtitle: str) -> bytes:
     img = np.full((360, 480, 3), (22, 14, 9), dtype=np.uint8)
     cv2.rectangle(img, (18, 18), (462, 342), (72, 48, 32), 1)
@@ -2123,6 +2339,10 @@ class RobotHub:
         self.estop_active = False
         self.flash_on = False
         self.model_name = "Chưa nạp"
+        self.model_lock = threading.Lock()
+        self.model_switching = False
+        self.available_models = []
+        self.current_model_path = ""
         self.cam1_fps = 0.0
         self.cam2_fps = 0.0
         self.cam1_det_count = 0
@@ -2138,6 +2358,10 @@ class RobotHub:
         self.yolo_cond = threading.Condition(self.lock)
         self.done_events = set()
         self.arm_cut_flag = False
+        self.fw_v2 = False
+        self.last_fw_probe = 0.0
+        self.arm_homed = False
+        self.arm_err_home = False
         self.cam1_raw_time = 0.0
         self.yolo_history = collections.deque(maxlen=40)
         self.vision_calib = load_vision_calib()
@@ -2148,13 +2372,23 @@ class RobotHub:
         self.vp_height_bias = 0.0
         self.vp_conf = 0.42
         self.vp_persist = True
+        self.vp_anti_blind = True
+        self.vp_auto_size = True
         self.vp_attempt = 0
+        self.vp_run_id = 0
+        self.vp_thread = None
         self.vp_target_info = ""
         self.vp_calibrating = False
         self.last_tree_id = None
         self.last_tree_seen = 0.0
         self.stable_hits = 0
         self.last_pick_time = 0.0
+        self.aruco_filter = ArucoStabilityFilter()
+        self.cam2_mirror = False
+        self.cam2_mirror_hits = 0
+        self.cam2_active_codes = []
+        self.cam2_seen_codes = []
+        self.cam2_frame_idx = 0
 
         self.cam1_raw = None
         self.cam1_raw_seq = 0
@@ -2173,21 +2407,78 @@ class RobotHub:
         self.snap_dir.mkdir(parents=True, exist_ok=True)
 
         self.model = None
+        self._discover_models(args.model)
         if not args.no_yolo:
-            mp = Path(args.model)
-            if mp.exists():
-                self.add_log("info", f"Đang nạp YOLO: {mp.name}")
-                self.model = YOLO(str(mp))
-                self.model_name = "V4 (512)" if args.imgsz == 512 else f"YOLO ({args.imgsz})"
-                self.add_log("ok", f"Sẵn sàng {self.model_name}")
+            if self.available_models:
+                first_path, first_lbl = self.available_models[0]
+                self._load_model(first_path, first_lbl)
             else:
-                self.add_log("warn", f"Không thấy file model: {mp}")
+                self.add_log("warn", "Không tìm thấy file model YOLO (best_v5.pt hoặc best.pt)!")
 
         self.detect_aruco = create_aruco_detector()
         self.cmd_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.cmd_sock.bind(("", 0))
         self.http_session = requests.Session()
         self.add_log("info", "Trung tâm điều khiển sẵn sàng. Chọn chế độ rồi bấm BẮT ĐẦU.")
+
+    def _discover_models(self, cli_model: str):
+        base_dir = Path(__file__).resolve().parent
+        candidates = []
+        if cli_model:
+            p_cli = Path(cli_model)
+            lbl = "AI V5" if "v5" in p_cli.name.lower() else ("AI V4" if p_cli.name.lower() == "best.pt" else p_cli.stem)
+            candidates.append((p_cli, lbl))
+        # Mặc định ưu tiên AI V4 ổn định; AI V5 chỉ nạp khi bấm nút chuyển model
+        candidates.append((base_dir.parent / "vision_ai" / "runs" / "detect" / "fruit_3class" / "weights" / "best.pt", "AI V4"))
+        candidates.append((base_dir / "best_v5.pt", "AI V5"))
+        seen_resolved = set()
+        self.available_models = []
+        for p, lbl in candidates:
+            try:
+                rp = str(p.resolve())
+            except OSError:
+                continue
+            if p.exists() and rp not in seen_resolved:
+                seen_resolved.add(rp)
+                self.available_models.append((rp, lbl))
+
+    def _load_model(self, path_str: str, label: str):
+        self.add_log("info", f"Đang nạp {label}: {Path(path_str).name}…")
+        try:
+            m = YOLO(path_str)
+            m.predict(np.zeros((240, 320, 3), dtype=np.uint8), imgsz=self.args.imgsz, iou=0.5, agnostic_nms=True, verbose=False)
+            with self.model_lock:
+                self.model = m
+            with self.lock:
+                self.current_model_path = path_str
+                self.model_name = f"{label} ({self.args.imgsz})"
+            self.add_log("ok", f"Sẵn sàng {label}: {Path(path_str).name}")
+            return True
+        except Exception as exc:
+            self.add_log("err", f"Lỗi nạp model {Path(path_str).name}: {exc}")
+            return False
+
+    def switch_model(self) -> dict:
+        with self.lock:
+            if self.vision_pick_active:
+                return {"ok": False, "reason": "Đang chạy Auto CAM 1 — dừng trước khi đổi AI!"}
+            if self.model_switching:
+                return {"ok": False, "reason": "Đang đổi model AI…"}
+            if len(self.available_models) < 2:
+                return {"ok": False, "reason": "Chỉ tìm thấy 1 file AI (cần cả best_v5.pt và best.pt)."}
+            cur_p = self.current_model_path
+            nxt_path, nxt_lbl = next((x for x in self.available_models if x[0] != cur_p), self.available_models[0])
+            self.model_switching = True
+
+        def _do():
+            try:
+                self._load_model(nxt_path, nxt_lbl)
+            finally:
+                with self.lock:
+                    self.model_switching = False
+
+        threading.Thread(target=_do, daemon=True).start()
+        return {"ok": True, "next": nxt_lbl}
 
     def add_log(self, lvl: str, msg: str):
         ts = time.strftime("%H:%M:%S")
@@ -2419,7 +2710,9 @@ class RobotHub:
         with self.lock:
             self.left = 0
             self.right = 0
-        self.send_udp_raw("STOP")
+            arm_moving = self.arm_busy or self.vision_pick_active
+        # Khi tay đang quay, firmware coi STOP là E-STOP -> dùng DRIVE:0,0 để chỉ dừng bánh!
+        self.send_udp_raw("DRIVE:0,0" if arm_moving else "STOP")
 
     def send_arm(self, cmd: str, picked_cls: str = "", internal: bool = False):
         cmd_u = cmd.strip().upper()
@@ -2500,19 +2793,64 @@ class RobotHub:
         with self.lock:
             self.vision_pick_stop.set()
             was_active = self.vision_pick_active
+            use_hold = self.fw_v2
             self.vision_pick_active = False
             self.vision_pick_stage = ""
             self.pose_cond.notify_all()
             self.yolo_cond.notify_all()
+        if was_active and use_hold:
+            self.send_udp_raw("ARM:HOLD")
+            time.sleep(0.04)
+            self.send_udp_raw("ARM:HOLD")
         if was_active:
-            self.add_log("warn", "■ Đã dừng mềm Auto CAM 1 (giữ nguyên lực servo). Bấm HOME hoặc Space nếu cần.")
+            msg = "■ Đã dừng mềm Auto CAM 1 (ARM:HOLD — giữ nguyên lực servo tại chỗ)." if use_hold else "■ Đã dừng mềm Auto CAM 1 (giữ nguyên lực servo). Bấm HOME hoặc Space nếu cần."
+            self.add_log("warn", msg)
+
+    def move_all_manual(self, target_pose, speed_dps: int = 25) -> dict:
+        with self.lock:
+            if not self.running or self.mode != "MANUAL" or self.estop_active:
+                return {"ok": False, "reason": "Chỉ dùng khi đang chạy ở chế độ Điều khiển tay."}
+            if not isinstance(target_pose, (list, tuple)) or len(target_pose) < 5:
+                return {"ok": False, "reason": "Sai định dạng góc."}
+            g = [max(JOINT_LIMITS[i][0], min(JOINT_LIMITS[i][1], int(round(float(target_pose[i]))))) for i in range(5)]
+            g5 = None
+            if len(target_pose) >= 6:
+                g5 = max(JOINT_LIMITS[5][0], min(JOINT_LIMITS[5][1], int(round(float(target_pose[5])))))
+            v = max(5, min(60, int(round(float(speed_dps)))))
+            use_v2 = self.fw_v2
+            cur5 = self.slave_pose[5]
+            if use_v2:
+                self.servos_powered = True
+        if use_v2:
+            self.send_udp_raw(f"ARM:M {g[0]} {g[1]} {g[2]} {g[3]} {g[4]} {v}")
+            self.add_log("tx", f"ARM -> M {g[0]} {g[1]} {g[2]} {g[3]} {g[4]} {v}")
+            if g5 is not None and g5 != cur5:
+                self.send_arm(f"J5 {g5}", internal=True)
+            return {"ok": True, "used_v2": True}
+        return {"ok": True, "used_v2": False}
+
+    def forget_vision_auto_size(self) -> dict:
+        with self.lock:
+            self.vision_calib["auto_measured"] = []
+            save_vision_calib(self.vision_calib)
+            self.vp_target_info = "Đã xóa dấu tự đo — lần gắp tới sẽ tự đo lại cỡ quả bằng 2 góc nhìn."
+            cfg = self._vision_cfg_locked()
+        self.add_log("info", "↺ Đã quên cỡ quả tự đo — lần Auto tới sẽ tự đo lại 2 góc nhìn.")
+        return {"ok": True, "vision_cfg": cfg}
+
+    def clear_aruco_codes(self):
+        with self.lock:
+            self.aruco_filter.clear()
+            self.cam2_active_codes = []
+            self.cam2_seen_codes = []
+        self.add_log("info", "CAM2: Đã xóa danh sách mã ArUco đã đọc.")
 
     def set_vision_config(self, body: dict) -> dict:
         with self.lock:
             if "arm_speed" in body:
-                self.vp_arm_speed = max(4, min(25, int(round(float(body["arm_speed"])))))
+                self.vp_arm_speed = max(4, min(60, int(round(float(body["arm_speed"])))))
             if "approach_mms" in body:
-                self.vp_approach_mms = max(3, min(16, int(round(float(body["approach_mms"])))))
+                self.vp_approach_mms = max(3, min(35, int(round(float(body["approach_mms"])))))
             if "max_retries" in body:
                 self.vp_max_retries = max(1, min(5, int(round(float(body["max_retries"])))))
             if "depth_bias" in body:
@@ -2523,6 +2861,10 @@ class RobotHub:
                 self.vp_conf = max(0.30, min(0.85, round(float(body["conf"]), 2)))
             if "persist" in body:
                 self.vp_persist = bool(body["persist"])
+            if "anti_blind" in body:
+                self.vp_anti_blind = bool(body["anti_blind"])
+            if "auto_size" in body:
+                self.vp_auto_size = bool(body["auto_size"])
             cfg = self._vision_cfg_locked()
         return {"ok": True, "vision_cfg": cfg}
 
@@ -2535,6 +2877,10 @@ class RobotHub:
             "height_bias": self.vp_height_bias,
             "conf": self.vp_conf,
             "persist": self.vp_persist,
+            "anti_blind": self.vp_anti_blind,
+            "auto_size": self.vp_auto_size,
+            "auto_measured": list(self.vision_calib.get("auto_measured", [])),
+            "fw_v2": self.fw_v2,
             "attempt": self.vp_attempt,
             "target_info": self.vp_target_info,
             "diam": dict(self.vision_calib["diam"]),
@@ -2635,19 +2981,29 @@ class RobotHub:
                 return {"ok": False, "reason": "Chưa kết nối S3 #1 (Master)!"}
             if not self.cam1_ip or (now - self.cam1_seen) >= 4.0:
                 return {"ok": False, "reason": "Chưa kết nối CAM #1!"}
+            old_t = self.vp_thread
+        if old_t is not None and old_t.is_alive():
+            old_t.join(timeout=0.35)
+        with self.lock:
+            if self.vision_pick_active:
+                return {"ok": True}
             auto_flipped = False
             if not self.cam1_flip180:
                 self.cam1_flip180 = True
                 auto_flipped = True
+            self.vp_run_id += 1
+            my_run_id = self.vp_run_id
             self.vision_pick_active = True
             self.vision_pick_stop.clear()
             self.arm_cut_flag = False
             self.vp_attempt = 0
             self.vision_pick_stage = "Chuẩn bị soi"
             self.vp_target_info = "Đang đưa tay về HOME rồi quét chậm…"
+            t = threading.Thread(target=self._vision_pick_worker, args=(my_run_id,), daemon=True)
+            self.vp_thread = t
         if auto_flipped:
             self.add_log("info", "Đã tự bật Lật ảnh CAM #1 (180°) để khớp hệ tọa độ 3D!")
-        threading.Thread(target=self._vision_pick_worker, daemon=True).start()
+        t.start()
         return {"ok": True}
 
     def _vp_check_abort(self):
@@ -2706,34 +3062,82 @@ class RobotHub:
     def _vp_wait_arm_cmd(self, cmd_name: str, timeout_s: float):
         with self.lock:
             self.done_events.discard(cmd_name)
+            started_closed = (self.slave_pose[5] > 120)
+            seq_last = self.pose_seq
         self.send_arm(cmd_name, internal=True)
         end_t = time.time() + timeout_s
         while time.time() < end_t:
             self._vp_check_abort()
-            with self.lock:
-                seq0 = self.pose_seq
             got = self._vp_wait_cond(
                 self.pose_cond,
-                lambda: (cmd_name in self.done_events) or (self.pose_seq > seq0),
+                lambda: (cmd_name in self.done_events) or (self.pose_seq > seq_last),
                 2.5,
             )
+            with self.lock:
+                seq_last_now = self.pose_seq
+                done = cmd_name in self.done_events
+                at_home = all(abs(self.slave_pose[i] - HOME_POSE[i]) <= 1 for i in range(6))
             if got:
-                with self.lock:
-                    done = cmd_name in self.done_events
-                    at_home = all(abs(self.slave_pose[i] - HOME_POSE[i]) <= 1 for i in range(6))
-                if done or at_home:
+                seq_last = seq_last_now
+                if done or (cmd_name == "HOME" and at_home) or (cmd_name == "DROP" and started_closed and at_home):
                     return
                 self.send_arm(cmd_name, internal=True)
                 self._vp_sleep(0.3)
             else:
                 self.send_arm("?", internal=True)
+                with self.lock:
+                    done2 = cmd_name in self.done_events
+                    at_home2 = all(abs(self.slave_pose[i] - HOME_POSE[i]) <= 1 for i in range(6))
+                if done2 or (cmd_name == "HOME" and at_home2) or (cmd_name == "DROP" and started_closed and at_home2):
+                    return
         raise _VPStop(f"Không thấy mạch báo xong {cmd_name} (kiểm tra tay có kẹt không).")
 
-    def _vp_move_smooth(self, target_pose, speed_dps: float = None):
-        """Phối hợp mượt CH0..CH4 nhích đồng đều (KHÔNG chạm CH5!)."""
+    def _vp_move_all_v2(self, target_pose, speed_dps: float, retries: int = 3):
+        """Gửi lệnh ARM:M quay đồng thời 5 khớp CH0..CH4 trên Firmware Bản 2 (tự HOME lại nếu nhận ERR:CAN_HOME)."""
+        g = [max(JOINT_LIMITS[i][0], min(JOINT_LIMITS[i][1], int(round(target_pose[i])))) for i in range(5)]
+        v = max(5, min(60, int(round(speed_dps))))
         with self.lock:
+            if all(abs(self.slave_pose[i] - g[i]) <= 1 for i in range(5)):
+                return
+        for attempt in range(retries + 1):
+            self._vp_check_abort()
+            with self.lock:
+                seq0 = self.pose_seq
+                start = list(self.slave_pose)
+                self.arm_err_home = False
+                self.servos_powered = True
+            max_diff = max(abs(g[i] - start[i]) for i in range(5))
+            if max_diff <= 1:
+                return
+            self.send_udp_raw(f"ARM:M {g[0]} {g[1]} {g[2]} {g[3]} {g[4]} {v}")
+            timeout_s = max_diff / float(v) + 2.5
+            ok = self._vp_wait_cond(
+                self.pose_cond,
+                lambda: self.arm_err_home or (self.pose_seq > seq0 and all(abs(self.slave_pose[i] - g[i]) <= 2 for i in range(5))),
+                timeout_s,
+            )
+            with self.lock:
+                need_home = self.arm_err_home
+                self.arm_err_home = False
+            if need_home:
+                self.add_log("warn", "FW V2 yêu cầu về HOME trước khi quay ARM:M — tự động đưa tay về HOME…")
+                self._vp_wait_arm_cmd("HOME", 25.0)
+                continue
+            if ok:
+                return
+            if attempt < retries:
+                self.add_log("warn", f"Chưa nhận phản hồi POSE cho ARM:M, gửi lại ({attempt + 2}/{retries + 1})…")
+        raise _VPStop(f"Mạch FW V2 không xác nhận lệnh ARM:M {g} (kiểm tra WiFi / nguồn servo).")
+
+    def _vp_move_smooth(self, target_pose, speed_dps: float = None):
+        """Phối hợp mượt CH0..CH4: tự dùng ARM:M (5 khớp đồng thời) nếu FW V2, ngược lại fallback vi bước ARM:J."""
+        with self.lock:
+            use_v2 = self.fw_v2
             start = list(self.slave_pose)
             spd = float(speed_dps if speed_dps is not None else self.vp_arm_speed)
+        if use_v2:
+            self._vp_move_all_v2(target_pose, max(5.0, min(60.0, spd)))
+            return
         spd = max(4.0, min(25.0, spd))
         max_diff = max(abs(int(round(target_pose[i])) - start[i]) for i in range(5))
         if max_diff == 0:
@@ -2755,7 +3159,30 @@ class RobotHub:
         if dist_cm < 0.05:
             return
         with self.lock:
+            use_v2 = self.fw_v2
             spd = float(speed_mms if speed_mms is not None else self.vp_approach_mms)
+        if use_v2:
+            step_cm = 1.5
+            s = 0.0
+            while s < dist_cm:
+                s_next = min(dist_cm, s + step_cm)
+                seg_cm = s_next - s
+                s = s_next
+                k = s / dist_cm
+                xt = xy_from[0] + (xy_to[0] - xy_from[0]) * k
+                yt = xy_from[1] + (xy_to[1] - xy_from[1]) * k
+                p = ik_exact_for_phi(ch0_deg, xt, yt, phi_deg, grip_deg)
+                if p is None:
+                    raise _VPUnreachable("Đường tiến/lùi thẳng chạm giới hạn khớp hoặc quá tải.")
+                with self.lock:
+                    cur = list(self.slave_pose)
+                max_jd = max(abs(p[i] - cur[i]) for i in range(5))
+                if max_jd <= 1:
+                    continue
+                seg_t = max(0.05, (seg_cm * 10.0) / max(1.0, spd))
+                dps = max(5, min(60, int(round(max_jd / seg_t))))
+                self._vp_move_all_v2(p, dps)
+            return
         step_cm = max(0.4, min(2.5, spd * 0.16))
         s = 0.0
         while s < dist_cm:
@@ -2772,7 +3199,7 @@ class RobotHub:
                 if p[i] != cur_i:
                     self._vp_move_joint(i, p[i])
 
-    def _vp_measure(self, n: int = 5, timeout_s: float = 4.5, near_P=None, radius_cm: float = 10.0, blacklist=(), min_hits: int = None, strict_near: bool = False):
+    def _vp_measure(self, n: int = 5, timeout_s: float = 4.5, near_P=None, radius_cm: float = 10.0, blacklist=(), min_hits: int = None, strict_near: bool = False, require_cls: str = ""):
         """Đo nhiều khung MỚI sau khi tay đứng yên: bỏ phiếu loại quả + lấy trung vị tọa độ 3D."""
         t0 = time.time() + 0.45
         last_t = t0
@@ -2804,33 +3231,39 @@ class RobotHub:
                 for cn, cf, box in dets:
                     if cf < conf_thr:
                         continue
+                    if require_cls and cn != require_cls:
+                        continue
                     Q, z, clipped = fruit_pos_vehicle(snap_pose, cn, box, w, h, cal)
+                    bw = float(box[2] - box[0])
+                    bh = max(1.0, float(box[3] - box[1]))
+                    if z > 50.0 or ((not clipped) and not (0.55 < (bw / bh) < 1.8)):
+                        continue
                     if lock_P is not None:
                         d_err = float(np.linalg.norm(Q - lock_P))
                         if d_err < radius_cm:
-                            cands.append((d_err, cn, Q, z, clipped, box, w, h))
+                            cands.append((d_err, cn, cf, Q, z, clipped, box, w, h))
                         if (not strict_near) and (target_f == "all" or cn == target_f):
-                            fb_cands.append((z + (15.0 if clipped else 0.0), cn, Q, z, clipped, box, w, h))
+                            fb_cands.append((z + (15.0 if clipped else 0.0), cn, cf, Q, z, clipped, box, w, h))
                     else:
                         if target_f != "all" and cn != target_f:
                             continue
                         if any(float(np.linalg.norm(Q - np.array(b, dtype=float))) <= 7.0 for b in blacklist):
                             continue
-                        cands.append((z + (15.0 if clipped else 0.0), cn, Q, z, clipped, box, w, h))
+                        cands.append((z + (15.0 if clipped else 0.0), cn, cf, Q, z, clipped, box, w, h))
                 if cands:
-                    _, cn, Q, z, clipped, box, w, h = min(cands, key=lambda x: x[0])
+                    _, cn, cf, Q, z, clipped, box, w, h = min(cands, key=lambda x: x[0])
                     if lock_P is None:
                         lock_P = Q
                     u_off = ((box[0] + box[2]) * 0.5) / max(1.0, float(w)) - 0.5
                     v_off = ((box[1] + box[3]) * 0.5) / max(1.0, float(h)) - 0.5
-                    obs.append((cn, Q, z, clipped, (u_off, v_off)))
+                    obs.append((cn, Q, z, clipped, (u_off, v_off), cf, box, w, h))
                 elif fb_cands:
-                    _, cn, Q, z, clipped, box, w, h = min(fb_cands, key=lambda x: x[0])
+                    _, cn, cf, Q, z, clipped, box, w, h = min(fb_cands, key=lambda x: x[0])
                     if fb_P is None or float(np.linalg.norm(Q - fb_P)) < 14.0:
                         fb_P = Q
                         u_off = ((box[0] + box[2]) * 0.5) / max(1.0, float(w)) - 0.5
                         v_off = ((box[1] + box[3]) * 0.5) / max(1.0, float(h)) - 0.5
-                        fallback_obs.append((cn, Q, z, clipped, (u_off, v_off)))
+                        fallback_obs.append((cn, Q, z, clipped, (u_off, v_off), cf, box, w, h))
                 if min_hits is not None and len(obs) >= min_hits and seen >= min_hits:
                     break
             if min_hits is not None and len(obs) >= min_hits and seen >= min_hits:
@@ -2842,20 +3275,28 @@ class RobotHub:
         need = min_hits if (min_hits is not None) else max(2, int(math.ceil(0.6 * seen)))
         if len(obs) < need:
             return None
-        cls_win, votes = collections.Counter(o[0] for o in obs).most_common(1)[0]
+        scores = collections.Counter()
+        for o in obs:
+            scores[o[0]] += float(o[5])
+        total_score = max(1e-6, sum(scores.values()))
+        cls_win, win_score = scores.most_common(1)[0]
         kept = [o for o in obs if o[0] == cls_win]
-        if len(obs) >= 3 and votes < 0.60 * len(obs):
-            self.add_log("warn", f"Chưa chắc loại quả ({votes}/{len(obs)} ảnh là {TARGET_LABEL.get(cls_win, cls_win)}), bỏ qua.")
+        if len(obs) >= 3 and win_score < 0.60 * total_score:
+            self.add_log("warn", f"Chưa chắc loại quả ({win_score / total_score * 100:.0f}% trọng số là {TARGET_LABEL.get(cls_win, cls_win)}), bỏ qua.")
             return None
         if target_f != "all" and cls_win != target_f:
             return None
         uv = np.median([o[4] for o in kept], axis=0)
+        box_med = tuple(float(v) for v in np.median([o[6] for o in kept], axis=0))
+        w_med = int(round(float(np.median([o[7] for o in kept]))))
+        h_med = int(round(float(np.median([o[8] for o in kept]))))
         return {
             "cls": cls_win,
             "P": np.median([o[1] for o in kept], axis=0),
             "z": float(np.median([o[2] for o in kept])),
             "clipped": sum(1 for o in kept if o[3]) * 2 > len(kept),
             "uv_off": (float(uv[0]), float(uv[1])),
+            "obs_ref": (snap_pose, cls_win, box_med, w_med, h_med),
         }
 
     def _vp_scan_for_fruit(self, blacklist=()):
@@ -2906,14 +3347,153 @@ class RobotHub:
             meas = meas2
         return meas
 
-    def _vision_pick_worker(self):
+    def _vp_auto_measure_size(self, meas: dict) -> dict:
+        """Tự đo đường kính thật của quả bằng 2 góc nhìn cách nhau >2.4 cm (chỉ chạy 1 lần mỗi loại quả)."""
+        cls_name = meas["cls"]
+        with self.lock:
+            enabled = bool(self.vp_auto_size)
+            done_set = set(self.vision_calib.get("auto_measured", []))
+            base_cal = {
+                "fx_norm": self.vision_calib["fx_norm"],
+                "fy_norm": self.vision_calib["fy_norm"],
+                "diam": dict(self.vision_calib["diam"]),
+            }
+        if (not enabled) or (cls_name in done_set):
+            return meas
+        lbl_cls = TARGET_LABEL.get(cls_name, cls_name)
+        views = []
+        P_cur = np.array(meas["P"], dtype=float)
+        cur_meas = meas
+        if not meas.get("clipped") and meas.get("obs_ref") is not None:
+            views.append(meas["obs_ref"])
+        else:
+            with self.lock:
+                cur_p = list(self.slave_pose)
+                self.vision_pick_stage = f"Tự đo cỡ {lbl_cls} (1/2)"
+            p1 = plan_viewpoint(P_cur, cur_p, ideal_z=15.5)
+            if p1 is not None:
+                self._vp_move_smooth(p1)
+                m1 = self._vp_measure(n=6, timeout_s=4.0, near_P=P_cur, radius_cm=14.0, min_hits=3, require_cls=cls_name)
+                if m1 is not None and not m1["clipped"]:
+                    views.append(m1["obs_ref"])
+                    P_cur = np.array(m1["P"], dtype=float)
+                    cur_meas = m1
+        if len(views) == 1:
+            with self.lock:
+                cur_p = list(self.slave_pose)
+                self.vision_pick_stage = f"Tự đo cỡ {lbl_cls} (2/2)"
+            target_z2 = max(9.5, float(cur_meas["z"]) - 5.0)
+            p2 = plan_viewpoint(P_cur, cur_p, ideal_z=target_z2)
+            if p2 is None:
+                _, _, tip, (_, _, phi3) = fk_arm_points(cur_p)
+                for d_step in (-5.0, -4.0, -3.5, 4.0, 3.5):
+                    cand = ik_exact_for_phi(cur_p[0], tip[0] + d_step * math.sin(phi3), tip[1] + d_step * math.cos(phi3), math.degrees(phi3), 105)
+                    if cand is not None:
+                        p2 = cand
+                        break
+            if p2 is not None:
+                self._vp_move_smooth(p2)
+                m2 = self._vp_measure(n=6, timeout_s=4.0, near_P=P_cur, radius_cm=14.0, min_hits=3, require_cls=cls_name)
+                if m2 is not None and not m2["clipped"]:
+                    views.append(m2["obs_ref"])
+                    cur_meas = m2
+        if len(views) == 2:
+            c1 = cam_pose_in_arm(views[0][0])[:2]
+            c2 = cam_pose_in_arm(views[1][0])[:2]
+            sep = math.hypot(c1[0] - c2[0], c1[1] - c2[1])
+            if sep > 2.4:
+                d_est, err_cm = solve_fruit_diam_2view(views[0], views[1], base_cal)
+                if 2.0 < d_est < 8.5 and err_cm < 2.0:
+                    with self.lock:
+                        self.vision_calib["diam"][cls_name] = round(d_est, 2)
+                        am = set(self.vision_calib.get("auto_measured", []))
+                        am.add(cls_name)
+                        self.vision_calib["auto_measured"] = sorted(am)
+                        save_vision_calib(self.vision_calib)
+                        new_cal = {
+                            "fx_norm": self.vision_calib["fx_norm"],
+                            "fy_norm": self.vision_calib["fy_norm"],
+                            "diam": dict(self.vision_calib["diam"]),
+                        }
+                    P_new, z_new, clip_new = fruit_pos_vehicle(*views[1], new_cal)
+                    cur_meas = dict(cur_meas)
+                    cur_meas["P"] = P_new
+                    cur_meas["z"] = z_new
+                    cur_meas["clipped"] = clip_new
+                    self.add_log("ok", f"✓ Tự đo 2 góc nhìn {lbl_cls}: cỡ {d_est:.1f} cm (vênh {err_cm:.2f} cm) — đã lưu!")
+                    return cur_meas
+        self.add_log("info", f"Chưa tự đo được cỡ 2 góc nhìn cho {lbl_cls} — dùng tạm {base_cal['diam'].get(cls_name, 4.5):.1f} cm.")
+        return cur_meas
+
+    def _vp_verify_caught(self, P_target, cls_target: str, origin_pose, tag_try: str, origin_obs=None):
+        """Kiểm tra 4 góc chống điểm mù (giữ NGUYÊN CH5=170° đóng chặt!) kết hợp IoU 2D + tia 3D trước khi cho phép DROP."""
+        with self.lock:
+            fast_v = max(16.0, min(60.0 if self.fw_v2 else 24.0, 2.0 * self.vp_arm_speed))
+            anti_blind = bool(self.vp_anti_blind)
+        base = list(origin_pose)
+        base[5] = 170
+
+        p_down = list(base)
+        p_down[3] = max(15, base[3] - 12)
+        rem_down = 12 - (base[3] - p_down[3])
+        if rem_down > 0:
+            cand_c2 = min(170, base[2] + rem_down)
+            p_try = list(p_down)
+            p_try[2] = cand_c2
+            kin_d = analyze_arm_pose(p_try, with_fruit=True)
+            if kin_d["load1_pct"] < 85.0 and kin_d["load2_pct"] < 85.0 and kin_d["y_tip"] >= -10.0:
+                p_down[2] = cand_c2
+        p_left = list(base)
+        p_left[0] = min(165, base[0] + 12)
+        p_right = list(base)
+        p_right[0] = max(15, base[0] - 12)
+
+        checks = [
+            ("1/4 góc gốc", base, 0.30, 5, 4.0),
+            ("2/4 cúi xuống -12°", p_down, 0.0, 4, 3.2),
+            ("3/4 liếc trái +12°", p_left, 0.0, 3, 2.8),
+            ("4/4 liếc phải -12°", p_right, 0.0, 3, 2.8),
+        ]
+        for idx, (label, pose_chk, extra_wait, n_fr, t_lim) in enumerate(checks):
+            if idx >= 1 and not anti_blind:
+                break
+            self._vp_check_abort()
+            with self.lock:
+                self.vision_pick_stage = f"Kiểm tra {label} ({tag_try})"
+            self._vp_move_smooth(pose_chk, speed_dps=fast_v)
+            if extra_wait > 0.0:
+                self._vp_sleep(extra_wait)
+            rad = 22.0 if idx == 0 else 13.0
+            det = self._vp_measure(
+                n=n_fr, timeout_s=t_lim, near_P=P_target, radius_cm=rad,
+                min_hits=2, strict_near=True, require_cls=cls_target,
+            )
+            if det is not None:
+                if idx == 0 and origin_obs is not None:
+                    same_view, reason = verify_same_fruit_view(
+                        origin_obs, det["obs_ref"], P_target, det["P"], base, det["clipped"]
+                    )
+                    if not same_view and (det["clipped"] or float(np.linalg.norm(det["P"] - P_target)) >= 11.0):
+                        self.add_log("info", f"Bỏ qua khung gần ống kính tại góc gốc ({reason}) — nghi quả đang nằm trong kẹp.")
+                        det = None
+                elif idx >= 1 and det["clipped"] and det["z"] < 7.5:
+                    det = None
+            if det is not None:
+                self.add_log("warn", f"Phát hiện quả vẫn còn trên cây ở bước kiểm tra {label}!")
+                return det
+            # Làm mới bộ đếm giữ lực CH5=170° giữa chừng để không chạm ngưỡng 30s ở tốc độ chậm
+            if idx == 1 and anti_blind:
+                self._vp_move_joint(5, 170, force=True, retries=1)
+        return None
+
+    def _vision_pick_worker(self, my_run_id: int = None):
         try:
             # Gửi DRIVE:0,0 (KHÔNG gửi STOP vì firmware coi STOP là E-STOP khi tay đang quay!)
             self.send_udp_raw("DRIVE:0,0")
             with self.lock:
                 self.vision_pick_stage = "Về HOME"
                 self.vp_attempt = 0
-            self.add_log("info", "🎯 Auto CAM 1 (Hybrid V2): Thấy quả là tiến tới hái ngay — chưa dính sẽ mò sâu hơn tới khi bắt được!")
+            self.add_log("info", "🎯 Auto CAM 1 (Hybrid V4): Ngàm cứng 2 nhịp + Quét 4 góc chống điểm mù!")
             self._vp_wait_arm_cmd("HOME", 25.0)
 
             while True:
@@ -2935,6 +3515,9 @@ class RobotHub:
                     return
 
                 meas = self._vp_center_fruit(meas)
+                with self.lock:
+                    origin_see_pose = list(self.slave_pose)
+                origin_see_pose[5] = 105
 
                 # TIẾN TỚI NGAY khi thấy quả ở xa (Z > 14.5 cm) — KHÔNG kéo lùi lại!
                 for fwd_idx in range(2):
@@ -2956,6 +3539,17 @@ class RobotHub:
                         self.add_log("warn", "Tiến tới gần nhưng tạm mất khung — vẫn giữ tọa độ trước để ráng vươn gắp!")
                         break
                     meas = m_fwd
+                    # Chỉ cập nhật góc gốc nếu vẫn còn đủ xa (>=10cm) và tầm tay <=23cm để không tạo điểm mù
+                    with self.lock:
+                        cand_origin = list(self.slave_pose)
+                    if meas["z"] >= 10.0 and float(fk_arm_points(cand_origin)[2][0]) <= 23.0:
+                        origin_see_pose = cand_origin
+                        origin_see_pose[5] = 105
+
+                origin_obs = meas.get("obs_ref")
+                meas = self._vp_auto_measure_size(meas)
+                if meas.get("obs_ref") is not None and all(abs(meas["obs_ref"][0][i] - origin_see_pose[i]) <= 2 for i in range(4)):
+                    origin_obs = meas["obs_ref"]
 
                 attempt = 0
                 last_delta = 0.0
@@ -3001,11 +3595,12 @@ class RobotHub:
                         P_eff = arm_to_vehicle(az_m, prev_attempt_r, 0.0, float(P_eff[2]))
                         floor_tag = f" [giữ sàn r={prev_attempt_r:.1f}cm]"
                     cls_name = meas["cls"]
-                    plan = plan_grasp_straight(P_eff, depth_bias=db + nd_d, height_bias=hb + nd_h, pre_dist=6.0, allow_clamp=True)
+                    total_depth = db + nd_d + VP_JAW_WRAP_CM
+                    plan = plan_grasp_straight(P_eff, depth_bias=total_depth, height_bias=hb + nd_h, pre_dist=6.0, allow_clamp=True)
                     if not plan["ok"]:
                         self.add_log("warn", plan["reason"] + " — quét tìm lại góc tiếp cận!")
                         break
-                    base_r = float(plan["grasp_xy"][0]) - (db + nd_d) * math.sin(math.radians(plan["phi"]))
+                    base_r = float(plan["grasp_xy"][0]) - total_depth * math.sin(math.radians(plan["phi"]))
                     prev_attempt_r = max(prev_attempt_r, base_r)
 
                     tag_try = f"Thử #{attempt}" if persist else f"Lần {attempt}/{max_ret}"
@@ -3025,6 +3620,23 @@ class RobotHub:
                     self._vp_move_smooth(plan["pose_pre"])
                     self._vp_move_joint(5, 105, force=True)
 
+                    # Tinh chỉnh cận cảnh IBVS ngay tại pose_pre trước khi lao vào quả
+                    m_pre = self._vp_measure(n=3, timeout_s=2.2, near_P=P_eff, radius_cm=10.0, min_hits=2, strict_near=True)
+                    if m_pre is not None:
+                        with self.lock:
+                            cur_pre = list(self.slave_pose)
+                            cal_pre = {"fx_norm": self.vision_calib["fx_norm"], "fy_norm": self.vision_calib["fy_norm"]}
+                        d_ch0, d_y = compute_pregrasp_ibvs_delta(cur_pre, m_pre["uv_off"], m_pre["z"], cal_pre)
+                        if abs(d_ch0) >= 1.5 or abs(d_y) >= 0.4:
+                            az_eff, r_eff = vehicle_az_r(P_eff)
+                            P_adj = arm_to_vehicle(az_eff + d_ch0, r_eff, 0.0, float(P_eff[2]))
+                            plan_adj = plan_grasp_straight(P_adj, depth_bias=total_depth, height_bias=hb + nd_h + d_y, pre_dist=6.0, allow_clamp=True)
+                            if plan_adj["ok"]:
+                                plan = plan_adj
+                                P_eff = P_adj
+                                self.add_log("info", f"Tinh chỉnh cận cảnh tại pose_pre: ΔCH0={d_ch0:+.1f}°, ΔY={d_y:+.2f}cm")
+                                self._vp_move_smooth(plan["pose_pre"])
+
                     with self.lock:
                         self.vision_pick_stage = f"Áp sát thẳng ({tag_try})"
                     try:
@@ -3033,11 +3645,15 @@ class RobotHub:
                         with self.lock:
                             slow_v = max(5.0, float(self.vp_arm_speed) * 0.7)
                         self._vp_move_smooth(plan["pose_grasp"], speed_dps=slow_v)
-                    self._vp_sleep(0.2)
 
+                    # Ngàm cứng 2 nhịp ép chặt 170° cho quả ôm chắc vào dây thun
                     with self.lock:
-                        self.vision_pick_stage = f"Kẹp 170° ({tag_try})"
+                        self.vision_pick_stage = f"Ngàm cứng 170° ({tag_try})"
+                    self._vp_sleep(0.20)
                     self._vp_move_joint(5, 170, force=True, retries=3)
+                    self._vp_sleep(0.20)
+                    self._vp_move_joint(5, 170, force=True, retries=2)
+                    self._vp_sleep(0.25)
 
                     with self.lock:
                         self.vision_pick_stage = f"Rút thẳng ({tag_try})"
@@ -3047,22 +3663,16 @@ class RobotHub:
                     except _VPUnreachable:
                         self._vp_move_smooth(plan["pose_pre"], speed_dps=max(6.0, float(self.vp_arm_speed)))
 
-                    # KIỂM TRA SAU GẮP (CHƯA VỀ HOME — giữ CH5=170 & CHẶN GIẬT LÙI!)
-                    with self.lock:
-                        cur_p = list(self.slave_pose)
-                        fast_v = min(22.0, 1.8 * self.vp_arm_speed)
-                    pre_x = float(fk_arm_points(plan["pose_pre"])[2][0])
-                    verify_pose = plan_viewpoint(P_eff, cur_p, ideal_z=11.5, min_x_tip=max(16.0, pre_x - 3.0)) or plan["pose_pre"]
-                    with self.lock:
-                        self.vision_pick_stage = f"Kiểm tra đã dính chưa ({tag_try})"
-                    self._vp_move_smooth(verify_pose, speed_dps=fast_v)
-                    still_there = self._vp_measure(n=4, timeout_s=3.5, near_P=P_eff, radius_cm=9.0, min_hits=2, strict_near=True)
+                    # KIỂM TRA 4 GÓC CHỐNG ĐIỂM MÙ + IoU/TIA 3D (CHƯA VỀ HOME — giữ CH5=170°!)
+                    still_there = self._vp_verify_caught(P_eff, cls_name, origin_see_pose, tag_try, origin_obs=origin_obs)
 
                     if still_there is None:
+                        # Làm mới bộ đếm giữ lực CH5=170° (30s) ngay trước khi kéo lên thả rổ!
+                        self._vp_move_joint(5, 170, force=True, retries=2)
                         with self.lock:
                             self.vision_pick_stage = "Thả rổ sau"
-                            self.vp_target_info = f"✓ Đã gắp trúng {TARGET_LABEL.get(cls_name, cls_name)} ({tag_try}) — đang thả rổ!"
-                        self.add_log("ok", f"✓ Đã gắp trúng {TARGET_LABEL.get(cls_name, cls_name)} ({tag_try})! Đưa về thả rổ sau…")
+                            self.vp_target_info = f"✓ Xác nhận 4 góc chống điểm mù: ĐÃ BẮT TRÚNG {TARGET_LABEL.get(cls_name, cls_name)} ({tag_try})!"
+                        self.add_log("ok", f"✓ Xác nhận qua 4 góc chống điểm mù: ĐÃ BẮT TRÚNG {TARGET_LABEL.get(cls_name, cls_name)} ({tag_try})! Đưa về thả rổ…")
                         self._vp_wait_arm_cmd("DROP", 40.0)
                         with self.lock:
                             if cls_name in self.counts:
@@ -3070,7 +3680,7 @@ class RobotHub:
                         return
 
                     last_delta = float(np.linalg.norm(still_there["P"] - P_eff))
-                    msg_miss = f"↻ {tag_try} chưa dính (quả vẫn còn, lệch {last_delta:.1f} cm) — mở kẹp & mò sâu hơn tiếp!"
+                    msg_miss = f"↻ {tag_try} chưa dính (phát hiện quả còn trên cây, lệch {last_delta:.1f} cm) — mở kẹp & mò lại tiếp!"
                     with self.lock:
                         self.vp_target_info = msg_miss
                     self.add_log("warn", msg_miss)
@@ -3087,9 +3697,10 @@ class RobotHub:
                 self.vp_target_info = msg
         finally:
             with self.lock:
-                self.vision_pick_active = False
-                self.vision_pick_stage = ""
-                self.vp_attempt = 0
+                if my_run_id is None or self.vp_run_id == my_run_id:
+                    self.vision_pick_active = False
+                    self.vision_pick_stage = ""
+                    self.vp_attempt = 0
 
     def toggle_flash(self):
         with self.lock:
@@ -3130,7 +3741,18 @@ class RobotHub:
             elif "PCA=ERR" in msg:
                 self.slave_pca = "ERR"
 
-            if msg.startswith("POSE:"):
+            if msg == "MV:1":
+                first_v2 = not self.fw_v2
+                self.fw_v2 = True
+                if first_v2:
+                    pass
+                else:
+                    suppress_log = True
+            elif msg == "ERR:CAN_HOME":
+                self.arm_err_home = True
+                self.arm_homed = False
+                self.pose_cond.notify_all()
+            elif msg.startswith("POSE:"):
                 m = re.search(r"POSE:(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)", msg)
                 if m:
                     self.slave_pose = [int(m.group(i)) for i in range(1, 7)]
@@ -3146,6 +3768,8 @@ class RobotHub:
                 self.done_events.add(msg[5:])
                 if msg == "DONE:HOME":
                     self.slave_pose = list(HOME_POSE)
+                    self.arm_homed = True
+                    self.arm_err_home = False
                     self.ch5_hold_since = 0.0
                     self.servos_powered = True
                     if self.cool_after_home:
@@ -3194,6 +3818,7 @@ class RobotHub:
                 self.slave_state = "ESTOP_OK"
                 self.arm_busy = False
                 self.arm_expected_done = ""
+                self.arm_homed = False
                 self.servos_powered = False
                 self.ch1_on_sec = 0.0
                 self.ch1_heavy_sec = 0.0
@@ -3219,6 +3844,7 @@ class RobotHub:
                 self.ch5_hold_since = 0.0
             elif msg.startswith("SLAVE_READY"):
                 self.slave_state = "READY"
+                self.arm_homed = False
                 self.servos_powered = False
                 self.ch1_on_sec = 0.0
                 self.ch1_heavy_sec = 0.0
@@ -3232,8 +3858,11 @@ class RobotHub:
                     suppress_log = True
 
         if not suppress_log:
-            lvl = "ok" if ("DONE:" in msg or "READY" in msg or "PONG" in msg) else ("warn" if "ERR" in msg or "WARN" in msg else "info")
-            self.add_log(lvl, f"SLAVE: {msg}")
+            if msg == "MV:1":
+                self.add_log("ok", "✓ Phát hiện Firmware S3 Bản 2 (5 khớp đồng thời tới 60°/s + ARM:HOLD)!")
+            else:
+                lvl = "ok" if ("DONE:" in msg or "READY" in msg or "PONG" in msg) else ("warn" if "ERR" in msg or "WARN" in msg else "info")
+                self.add_log(lvl, f"SLAVE: {msg}")
         if do_auto_off:
             self.send_arm("OFF", internal=True)
             self.add_log("ok", "❄ Đã về HOME và tự ngắt servo cho mát!")
@@ -3531,11 +4160,17 @@ class RobotHub:
             now = time.time()
             with self.lock:
                 ip = self.master_ip
-                do_ping = bool(ip) and (not self.arm_busy) and (not self.vision_pick_active) and (not self.estop_active) and ((now - self.last_auto_ping) >= 5.0)
+                idle_ok = bool(ip) and (not self.arm_busy) and (not self.vision_pick_active) and (not self.estop_active)
+                do_ping = idle_ok and ((now - self.last_auto_ping) >= 5.0)
                 if do_ping:
                     self.last_auto_ping = now
+                do_probe_v2 = idle_ok and (not self.fw_v2) and ((now - self.last_fw_probe) >= 4.0)
+                if do_probe_v2:
+                    self.last_fw_probe = now
             if do_ping:
                 self.send_udp_raw("ARM:PING")
+            if do_probe_v2:
+                self.send_udp_raw("ARM:M?")
             if ip:
                 try:
                     r = s.get(f"http://{ip}/status", timeout=0.6)
@@ -3618,7 +4253,12 @@ class RobotHub:
                 }
 
             pred_conf = min(0.30, conf_hud)
-            results = self.model.predict(frame, imgsz=self.args.imgsz, conf=pred_conf, verbose=False)
+            with self.model_lock:
+                cur_model = self.model
+                if cur_model is None:
+                    continue
+                results = cur_model.predict(frame, imgsz=self.args.imgsz, conf=pred_conf, iou=0.5, agnostic_nms=True, verbose=False)
+            time.sleep(0.015)  # Nhả CPU/GIL cho luồng stream CAM 1 & CAM 2 mượt tối đa
             h1, w1 = frame.shape[:2]
             raw_dets = []
             dets = []
@@ -3746,28 +4386,49 @@ class RobotHub:
                 now = time.time()
                 last_ok = now
                 h2, w2 = frame.shape[:2]
-                # Chạy ArUco trên ảnh gốc CIF (nét hơn + nhanh hơn sau khi phóng to!)
+                self.cam2_frame_idx += 1
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                corners, ids, _ = self.detect_aruco(gray)
+                found_map = detect_aruco_enhanced(self.detect_aruco, gray, allow_upscale=False)
+
                 vis = cv2.resize(frame, (480, 360))
-                if ids is not None and len(ids) > 0:
+                dists = {}
+                if found_map:
                     sx, sy = 480.0 / max(1, w2), 360.0 / max(1, h2)
-                    flat_ids = np.asarray(ids).reshape(-1)
-                    for idx, mid_val in enumerate(flat_ids):
-                        mid = int(mid_val)
-                        pts = np.asarray(corners[idx]).reshape(-1, 2).astype(np.float32)
+                    for mid, pts_raw in sorted(found_map.items()):
+                        dist_cm = estimate_aruco_dist_cm(mid, pts_raw, w2, h2)
+                        dists[mid] = dist_cm
+                        pts = pts_raw.copy()
                         pts[:, 0] *= sx
                         pts[:, 1] *= sy
                         pts_i = pts.astype(int)
                         col = (0, 255, 120) if 1 <= mid <= 6 else (80, 220, 255)
                         cv2.polylines(vis, [pts_i], True, col, 2)
                         cx, cy = int(pts_i[:, 0].mean()), int(pts_i[:, 1].mean())
-                        txt = f"T{mid}" if 1 <= mid <= 6 else f"ID:{mid}"
-                        cv2.putText(vis, txt, (cx - 18, max(20, cy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.85, col, 2, cv2.LINE_AA)
+                        d_str = f" {dist_cm:.0f}cm" if dist_cm is not None else ""
+                        txt = (f"T{mid}" if 1 <= mid <= 6 else f"#{mid}") + d_str
+                        cv2.putText(vis, txt, (max(4, cx - 22), max(20, cy - 10)), cv2.FONT_HERSHEY_SIMPLEX, 0.72, col, 2, cv2.LINE_AA)
                         if 1 <= mid <= 6:
                             with self.lock:
                                 self.last_tree_id = mid
                                 self.last_tree_seen = now
+
+                newly_confirmed = self.aruco_filter.update(found_map.keys())
+                with self.lock:
+                    self.cam2_active_codes = sorted(self.aruco_filter.active)
+                    self.cam2_seen_codes = sorted(self.aruco_filter.confirmed_counts.keys())
+                for mid in newly_confirmed:
+                    label_m = f"Cây T{mid}" if mid <= 6 else f"Quả #{mid}"
+                    d_val = dists.get(mid)
+                    self.add_log("ok", f"CAM2 xác nhận mã: {label_m}" + (f" (~{d_val:.1f} cm)" if d_val is not None else ""))
+                    try:
+                        write_hdr = not ARUCO_CSV_FILE.exists()
+                        with open(ARUCO_CSV_FILE, "a", newline="", encoding="utf-8-sig") as fp:
+                            wcsv = csv.writer(fp)
+                            if write_hdr:
+                                wcsv.writerow(["gio", "ma", "ten", "cach_cm"])
+                            wcsv.writerow([time.strftime("%Y-%m-%d %H:%M:%S"), mid, label_m, "" if d_val is None else d_val])
+                    except OSError:
+                        pass
 
                 cnt += 1
                 now_p = time.perf_counter()
@@ -3845,6 +4506,9 @@ class RobotHub:
 
             return {
                 "model_name": self.model_name,
+                "model_switching": self.model_switching,
+                "available_models_count": len(self.available_models),
+                "fw_v2": self.fw_v2,
                 "target": self.target,
                 "mode": self.mode,
                 "mode_label": label,
@@ -3881,6 +4545,9 @@ class RobotHub:
                     "online": r_dict["cam2"]["online"],
                     "ip": self.cam2_ip,
                     "fps": self.cam2_fps,
+                    "active_codes": list(self.cam2_active_codes),
+                    "seen_codes": list(self.cam2_seen_codes),
+                    "mirror": self.cam2_mirror,
                 },
                 "master": {
                     "online": r_dict["master"]["online"],
@@ -3905,10 +4572,19 @@ class RobotHub:
             threading.Thread(target=fn, daemon=True).start()
 
 
-def make_handler(hub: RobotHub):
+def make_handler(hub: RobotHub, lan_token: str = ""):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             pass
+
+        def _auth_ok(self) -> bool:
+            if self.client_address[0] in ("127.0.0.1", "::1"):
+                return True
+            if not lan_token:
+                return False
+            qs = parse_qs(urlparse(self.path).query)
+            got = qs.get("ma", [""])[0]
+            return secrets.compare_digest(got.encode("utf-8"), lan_token.encode("utf-8"))
 
         def _json(self, obj, code=200):
             data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -3947,6 +4623,9 @@ def make_handler(hub: RobotHub):
                 pass
 
         def do_GET(self):
+            if not self._auth_ok():
+                self._json({"error": "Sai mã truy cập LAN"}, 403)
+                return
             p = urlparse(self.path).path
             if p == "/" or p == "/index.html":
                 raw = DASHBOARD_HTML.encode("utf-8")
@@ -3965,6 +4644,9 @@ def make_handler(hub: RobotHub):
                 self._json({"error": "not found"}, 404)
 
         def do_POST(self):
+            if not self._auth_ok():
+                self._json({"error": "Sai mã truy cập LAN"}, 403)
+                return
             p = urlparse(self.path).path
             length = int(self.headers.get("Content-Length") or 0)
             body = {}
@@ -4021,6 +4703,15 @@ def make_handler(hub: RobotHub):
                 self._json(res)
             elif p == "/api/vision_calib_reset":
                 self._json(hub.reset_vision_calib())
+            elif p == "/api/vision_forget_size":
+                self._json(hub.forget_vision_auto_size())
+            elif p == "/api/switch_model":
+                self._json(hub.switch_model())
+            elif p == "/api/clear_aruco":
+                hub.clear_aruco_codes()
+                self._json({"ok": True})
+            elif p == "/api/arm_move_all":
+                self._json(hub.move_all_manual(body.get("pose"), body.get("speed", 25)))
             elif p == "/api/auto_speed":
                 spd = max(60, min(200, int(body.get("speed", 95))))
                 with hub.lock:
@@ -4068,26 +4759,38 @@ def make_handler(hub: RobotHub):
 
 
 def main():
-    default_model = Path(__file__).resolve().parent.parent / "vision_ai" / "runs" / "detect" / "fruit_3class" / "weights" / "best.pt"
     ap = argparse.ArgumentParser(description="Trung Tam Dieu Khien Robot Thu Hoach Thong Minh")
     ap.add_argument("--port", type=int, default=5050, help="Cổng web nội bộ")
     ap.add_argument("--master", default="", help="IP tĩnh S3 #1 (tuỳ chọn)")
     ap.add_argument("--cam1", default="", help="IP tĩnh CAM #1 (tuỳ chọn)")
     ap.add_argument("--cam2", default="", help="IP tĩnh CAM #2 (tuỳ chọn)")
-    ap.add_argument("--model", default=str(default_model), help="Đường dẫn best.pt")
+    ap.add_argument("--model", default="", help="Đường dẫn model YOLO (mặc định ưu tiên best.pt V4 ổn định, có nút chuyển sang V5)")
     ap.add_argument("--imgsz", type=int, default=320, help="Kích thước suy luận YOLO (320 nhanh mượt trên CPU, có thể đặt 512)")
     ap.add_argument("--conf", type=float, default=0.45, help="Ngưỡng confidence YOLO")
+    ap.add_argument("--dien-thoai", dest="dien_thoai", action="store_true", help="Cho phép điện thoại cùng WiFi truy cập bằng mã bảo mật")
     ap.add_argument("--no-yolo", action="store_true", help="Tắt YOLO để test nhanh")
     ap.add_argument("--no-browser", action="store_true", help="Không tự mở trình duyệt")
     args = ap.parse_args()
+
+    lan_token = secrets.token_urlsafe(6) if args.dien_thoai else ""
+    bind_host = "0.0.0.0" if args.dien_thoai else "127.0.0.1"
 
     hub = RobotHub(args)
     hub.start_threads()
 
     url = f"http://127.0.0.1:{args.port}"
-    srv = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(hub))
+    srv = ThreadingHTTPServer((bind_host, args.port), make_handler(hub, lan_token=lan_token))
     print(f"\n=======================================================")
     print(f"  TRUNG TAM DIEU KHIEN: {url}")
+    if lan_token:
+        s_ip = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s_ip.connect(("10.255.255.255", 1))
+            print(f"  MO TREN DIEN THOAI:   http://{s_ip.getsockname()[0]}:{args.port}/?ma={lan_token}")
+        except OSError:
+            print("  (Chua co WiFi LAN de hien link dien thoai)")
+        finally:
+            s_ip.close()
     print(f"  Nhan Ctrl+C trong PowerShell de tat an toan.")
     print(f"=======================================================\n")
 
